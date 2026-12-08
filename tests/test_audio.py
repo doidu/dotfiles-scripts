@@ -28,7 +28,9 @@ elif args[0] == "set-sink-port":
     sink(args[1])["active_port"] = args[2]
 elif args[0] == "set-sink-volume":
     for channel, value in zip(["front-left", "front-right"], args[2:], strict=True):
-        sink(args[1])["volume"][channel]["value"] = int(value)
+        # QUANTIZE mimics a hardware mixer that reports a rounded level back.
+        step = int(os.environ.get("QUANTIZE", "1"))
+        sink(args[1])["volume"][channel]["value"] = int(value) // step * step
 elif args[0] == "set-sink-mute":
     sink(args[1])["mute"] = args[2] == "1"
 elif args[0] == "move-sink-input":
@@ -124,8 +126,55 @@ with tempfile.TemporaryDirectory() as directory:
     assert close(levels(sinks[PCI]), [10, round(10 * RATIO, 2)])
     _, sinks = audio("right-up")
     assert close(levels(sinks[PCI]), [10, round(10 * RATIO + 2, 2)])
-    _, sinks = audio("left-down")
-    assert levels(sinks[PCI])[0] == 8
+    _, sinks = audio("left-down")  # 10 -> 8 would cross R 9.27, so it stops on it
+    left, right = sinks[PCI]["volume"]["front-left"]["value"], sinks[PCI]["volume"]["front-right"]["value"]
+    assert left == right and close([left * 100 / FULL], [10 * RATIO + 2])
+    assert "System  9.3%" in (root / "popup").read_text()
+
+    # Detent: rear right steps from 72.72 land exactly on L 100, combine, then continue past.
+    reset()
+    audio("cycle")
+    for _ in range(13):
+        _, sinks = audio("right-up")
+    assert close(levels(sinks[PCI]), [100, 98.72])
+    assert "L 100.0%  R 98.7%" in (root / "popup").read_text()
+    _, sinks = audio("right-up")
+    assert sinks[PCI]["volume"]["front-left"] == sinks[PCI]["volume"]["front-right"]
+    assert "System  100%" in (root / "popup").read_text()
+    assert json.loads((root / "state/audio/state.json").read_text())["rear"]["ratio"] == [1.0, 1.0]
+    for action in ["down"] * 7 + ["up"] * 3:  # Centered stays exactly equal at every level.
+        _, sinks = audio(action)
+        assert sinks[PCI]["volume"]["front-left"] == sinks[PCI]["volume"]["front-right"]
+    assert "System  80%" in (root / "popup").read_text()
+    _, sinks = audio("right-up")
+    assert close(levels(sinks[PCI]), [80, 82]) and "L 80.0%  R 82.0%" in (root / "popup").read_text()
+
+    # Close but not exact never combines: 80.5 vs 80 shows both with one decimal.
+    reset()
+    data = json.loads((root / "audio.json").read_text())
+    data["sinks"][0]["volume"] = stereo(round(0.8 * FULL), round(0.805 * FULL))
+    (root / "audio.json").write_text(json.dumps(data))
+    audio("show")
+    assert "System   L 80.0%  R 80.5%" in (root / "popup").read_text()
+    data["sinks"][0]["volume"] = stereo(round(0.8 * FULL), round(0.8 * FULL) + 1)  # one raw unit apart
+    (root / "audio.json").write_text(json.dumps(data))
+    audio("show")
+    assert "System   L 80.0%  R 80.0%" in (root / "popup").read_text()
+
+    # A mixer that rounds the level must not be mistaken for an outside change (no drift).
+    reset()
+    for action in ["down"] * 3 + ["left-down"] * 2 + ["up"]:
+        audio(action, QUANTIZE="479")
+    saved = json.loads((root / "state/audio/state.json").read_text())["front"]
+    assert saved["master"] == 90 and close([saved["master"] * saved["ratio"][0]], [81 * 90 / 85])
+
+    # Corrupt or invalid saved state is ignored instead of crashing.
+    for bad in ["{not json", '{"front": {"master": "x"}}', '{"front": {"master": 50, "ratio": [0, 0], "mute": false}}', "[]"]:
+        reset()
+        (root / "state/audio").mkdir(parents=True)
+        (root / "state/audio/state.json").write_text(bad)
+        _, sinks = audio("down")
+        assert close(levels(sinks[PCI]), [95, 95])
 
     # Cap at 150%; the louder side stops and the quieter keeps its ratio.
     reset()
@@ -163,7 +212,7 @@ with tempfile.TemporaryDirectory() as directory:
     audio("cycle")
     data, sinks = audio("cycle")
     assert sinks[PCI]["mute"] is True and close(levels(sinks[PCI]), [93, 95])
-    assert "muted (L 93%  R 95%)" in (root / "popup").read_text()
+    assert "muted (L 93.0%  R 95.0%)" in (root / "popup").read_text()
     assert "-c audio.muted" in (root / "popup").read_text() and "-r 7" in (root / "popup").read_text()
 
     # Changes made outside the script are adopted.
@@ -189,7 +238,7 @@ with tempfile.TemporaryDirectory() as directory:
     audio("cycle")
     audio("show")
     popup = (root / "popup").read_text()
-    for text in ["Output   Headphones (rear)", "System   L 100%  R 73%", "Balance  R -8.3 dB", "Mute     off"]:
+    for text in ["Output   Headphones (rear)", "System   L 100.0%  R 72.7%", "Balance  R -8.3 dB", "Mute     off"]:
         assert text in popup, popup
 
     # No notification daemon falls back to hyprctl notify; unknown output fails loudly.

@@ -54,7 +54,7 @@ def pct(raw):
 
 
 def raw(percent):
-    return str(round(percent * FULL / 100))
+    return round(clamp(percent) * FULL / 100)
 
 
 # --- Outputs -------------------------------------------------------------
@@ -92,11 +92,28 @@ def current(pci, usb):
 
 # --- Per-output state ----------------------------------------------------
 
+def valid(entry):
+    """Sanity check one saved output; invalid entries are re-seeded from the sink."""
+    number = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    ratio = entry.get("ratio") if isinstance(entry, dict) else None
+    return (number(entry.get("master")) and 0 <= entry["master"] <= CAP
+            and isinstance(ratio, list) and len(ratio) == 2 and all(number(r) and r >= 0 for r in ratio)
+            and max(ratio) > 0 and isinstance(entry.get("mute"), bool))
+
+
 def load():
     try:
-        return json.loads((STATE / "state.json").read_text())
-    except FileNotFoundError:
-        return {}
+        state = json.loads((STATE / "state.json").read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}  # Missing or corrupt: start fresh from the sinks.
+    state = {k: e for k, e in state.items() if k in OUTPUTS and valid(e)} if isinstance(state, dict) else {}
+    for entry in state.values():
+        top = max(entry["ratio"])
+        entry["ratio"] = [1.0 if abs(r / top - 1) < 1e-9 else r / top for r in entry["ratio"]]
+        seen = entry.get("seen")
+        if not (isinstance(seen, list) and len(seen) == 2 and all(type(v) is int for v in seen)):
+            entry.pop("seen", None)
+    return state
 
 
 def save(state):
@@ -105,44 +122,69 @@ def save(state):
     tmp.replace(STATE / "state.json")
 
 
-def sink_channels(sink):
-    return [pct(sink["volume"][c]["value"]) for c in ("front-left", "front-right")]
+def sink_raw(sink):
+    return [int(sink["volume"][c]["value"]) for c in ("front-left", "front-right")]
 
 
 def channels(entry):
     return [entry["master"] * r for r in entry["ratio"]]
 
 
+def raw_channels(entry):
+    """The exact integers sent to PipeWire; equality is decided on these."""
+    return [raw(v) for v in channels(entry)]
+
+
 def set_channels(entry, left, right):
     """Store explicit channel levels; keep the old ratio when both are silent."""
     master = max(left, right)
-    if master > 0:
+    if left == right:
+        entry["ratio"] = [1.0, 1.0]  # Exactly centered, so every later level stays equal.
+    elif master > 0:
         entry["ratio"] = [left / master, right / master]
     entry["master"] = master
+
+
+def step_channel(entry, side, delta):
+    """Move one channel; a step that reaches or crosses the other channel stops on it."""
+    levels = channels(entry)
+    old, other = levels[side], levels[1 - side]
+    new = clamp(old + delta)
+    if old != other and (old - other) * (new - other) <= 0:
+        new = other
+    levels[side] = new
+    set_channels(entry, *levels)
+    return new
 
 
 def entry_for(state, name, sink):
     """Saved settings for an output, seeded from the sink the first time."""
     if name not in state:
-        state[name] = {"master": clamp(max(sink_channels(sink))),
+        state[name] = {"master": clamp(pct(max(sink_raw(sink)))),
                        "ratio": SEED_RATIO.get(name, [1.0, 1.0]), "mute": False}
     return state[name]
 
 
 def sync(state, name, sink):
-    """Adopt changes made outside this script (pavucontrol etc.) on the active output."""
+    """Adopt changes made outside this script (pavucontrol etc.) on the active output.
+
+    Hardware mixers can report a rounded level (set 7655, read 7176), so compare the
+    sink with what it reported after our last write, never with what we asked for.
+    """
     entry = entry_for(state, name, sink)
-    actual = sink_channels(sink)
-    if any(abs(a - b) > 0.5 for a, b in zip(channels(entry), actual)):
-        set_channels(entry, *map(clamp, actual))
+    actual = sink_raw(sink)
+    if entry.get("seen") != actual:
+        set_channels(entry, *(clamp(pct(v)) for v in actual))
+        entry["seen"] = actual
     entry["mute"] = sink["mute"]
     return entry
 
 
 def apply(entry, sink_name):
-    left, right = (raw(clamp(v)) for v in channels(entry))
-    run("pactl", "set-sink-volume", sink_name, left, right)
+    left, right = raw_channels(entry)
+    run("pactl", "set-sink-volume", sink_name, str(left), str(right))
     run("pactl", "set-sink-mute", sink_name, "1" if entry["mute"] else "0")
+    entry["seen"] = sink_raw(next(s for s in pactl_json("sinks") if s["name"] == sink_name))
 
 
 def switch(state, pci, usb, name):
@@ -204,16 +246,22 @@ def stream_level(streams):
 
 def set_streams(streams, level):
     for stream in streams:
-        run("pactl", "set-sink-input-volume", str(stream["index"]), raw(level))
+        run("pactl", "set-sink-input-volume", str(stream["index"]), str(raw(level)))
         for value in stream["volume"].values():
-            value["value"] = int(raw(level))
+            value["value"] = raw(level)
 
 
 # --- Popups --------------------------------------------------------------
 
 def level_text(entry):
-    left, right = (round(v) for v in channels(entry))
-    text = f"{left}%" if left == right else f"L {left}%  R {right}%"
+    """One value only when L and R are exactly equal: same integers sent and same reported back."""
+    sent, seen = raw_channels(entry), entry.get("seen", raw_channels(entry))
+    if sent[0] == sent[1] and seen[0] == seen[1]:
+        text = f"{channels(entry)[0]:.1f}".removesuffix(".0") + "%"
+    else:
+        # Sent equal but the device reports a difference: show what the device has.
+        left, right = channels(entry) if sent[0] != sent[1] else map(pct, seen)
+        text = f"L {left:.1f}%  R {right:.1f}%"
     return f"muted ({text})" if entry["mute"] else text
 
 
@@ -289,10 +337,8 @@ def main(action):
     if action in ("up", "down"):
         entry["master"] = bar = clamp(entry["master"] + (STEP if action == "up" else -STEP))
     elif action.startswith(("left-", "right-")):
-        levels = channels(entry)
-        side = 0 if action.startswith("left") else 1
-        levels[side] = bar = clamp(levels[side] + (CHANNEL_STEP if action.endswith("up") else -CHANNEL_STEP))
-        set_channels(entry, *levels)
+        bar = step_channel(entry, 0 if action.startswith("left") else 1,
+                           CHANNEL_STEP if action.endswith("up") else -CHANNEL_STEP)
     elif action == "mute":
         entry["mute"] = not entry["mute"]
     elif action.startswith("window-"):
