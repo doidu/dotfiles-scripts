@@ -20,7 +20,7 @@ The sink and port names are at the top of `audio`. Change them there if your har
 |---|---|
 | `audio cycle` | Switch front → rear → USB → front. Missing outputs are skipped. Playing streams move to the new output. |
 | `audio up` / `down` | System volume ±5%. A left/right difference is kept as a fixed ratio. |
-| `audio left-up` / `left-down` | Left channel only, ±2% (on any output) |
+| `audio left-up` / `left-down` | Left channel only, ±2% (on any output). A step that would reach or cross the other channel stops exactly on it. |
 | `audio right-up` / `right-down` | Right channel only, ±2% (on any output) |
 | `audio mute` | Mute or unmute the current output only |
 | `audio window-up` / `window-down` | Volume of the focused window's app, ±5%, same on L and R. Covers all of the app's streams. |
@@ -28,6 +28,8 @@ The sink and port names are at the top of `audio`. Change them there if your har
 | `audio show` | Detailed popup for 6 s: output, L/R levels, balance in dB, mute, and focused app |
 
 Volume is capped at 150%. Each adjustment shows a popup for 1.5 s with the output, the system level (one value when L = R), the focused app's level, and a bar for the value you changed.
+
+The system level shows one value only when L and R are exactly equal. That means the same integers were sent to PipeWire and the device reported the same values back. Otherwise both values show with one decimal, e.g. `L 80.0%  R 80.5%`.
 
 The bar covers 0 to 100%. Above 100%, the bar stays full and an orange overlay grows from the left (150% fills half). mako's background fill does the same through the `audio.boost` category.
 
