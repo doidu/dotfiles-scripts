@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+"""Cycle audio outputs, adjust balanced volume and per-app volume, and show popups.
+
+Usage: audio {cycle|up|down|left-up|left-down|right-up|right-down|mute|window-up|window-down|show}
+
+Each output remembers its own volume, left/right ratio and mute state in
+$XDG_STATE_HOME/audio/state.json. Overall volume moves the louder channel and
+keeps the quieter one at a fixed ratio (a fixed dB offset), so the balance
+survives going down to 0% and back up.
+"""
+import fcntl
+import html
+import json
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+PCI_SINK = "alsa_output.pci-0000_0b_00.4.analog-stereo"
+USB_PREFIX = "alsa_output.usb-Apple__Inc._EarPods"
+# Labels describe attached equipment, not the socket names ALSA reports.
+OUTPUTS = {
+    "front": ("Speaker (front)", "analog-output-headphones"),
+    "rear": ("Headphones (rear)", "analog-output-lineout"),
+    "usb": ("EarPods (USB)", None),
+}
+STEP, CHANNEL_STEP, CAP = 5, 2, 150
+FULL = 65536  # pactl raw value for 100%
+# Rear calibration from the old script: right at 72.72% of left (-8.30 dB).
+SEED_RATIO = {"rear": [1.0, 47659 / FULL]}
+STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "audio"
+ICON, MUTED_ICON = "\U000F057E", "\U000F0581"  # Nerd Font volume_high / volume_off
+ACTIONS = ("cycle", "up", "down", "left-up", "left-down", "right-up", "right-down",
+           "mute", "window-up", "window-down", "show")
+
+
+def run(*cmd):
+    return subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+
+
+def pactl_json(kind):
+    return json.loads(run("pactl", "-f", "json", "list", kind))
+
+
+def clamp(value):
+    return max(0.0, min(float(CAP), value))
+
+
+def pct(raw):
+    return raw * 100 / FULL
+
+
+def raw(percent):
+    return str(round(percent * FULL / 100))
+
+
+# --- Outputs -------------------------------------------------------------
+
+def find_sinks():
+    sinks = pactl_json("sinks")
+    pci = next((s for s in sinks if s["name"] == PCI_SINK), None)
+    usb = next((s for s in sinks if s["name"].startswith(USB_PREFIX)), None)
+    return pci, usb
+
+
+def available(pci, usb):
+    names = []
+    for name, (_, port) in OUTPUTS.items():
+        if port is None:
+            present = usb is not None
+        else:
+            present = pci is not None and any(
+                p["name"] == port and p["availability"] != "not available" for p in pci["ports"])
+        if present:
+            names.append(name)
+    return names
+
+
+def current(pci, usb):
+    default = run("pactl", "get-default-sink").strip()
+    if usb and default == usb["name"]:
+        return "usb", usb
+    if pci and default == pci["name"]:
+        for name, (_, port) in OUTPUTS.items():
+            if port == pci["active_port"]:
+                return name, pci
+    return None, None
+
+
+# --- Per-output state ----------------------------------------------------
+
+def load():
+    try:
+        return json.loads((STATE / "state.json").read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def save(state):
+    tmp = STATE / "state.json.tmp"
+    tmp.write_text(json.dumps(state, indent=2))
+    tmp.replace(STATE / "state.json")
+
+
+def sink_channels(sink):
+    return [pct(sink["volume"][c]["value"]) for c in ("front-left", "front-right")]
+
+
+def channels(entry):
+    return [entry["master"] * r for r in entry["ratio"]]
+
+
+def set_channels(entry, left, right):
+    """Store explicit channel levels; keep the old ratio when both are silent."""
+    master = max(left, right)
+    if master > 0:
+        entry["ratio"] = [left / master, right / master]
+    entry["master"] = master
+
+
+def entry_for(state, name, sink):
+    """Saved settings for an output, seeded from the sink the first time."""
+    if name not in state:
+        state[name] = {"master": clamp(max(sink_channels(sink))),
+                       "ratio": SEED_RATIO.get(name, [1.0, 1.0]), "mute": False}
+    return state[name]
+
+
+def sync(state, name, sink):
+    """Adopt changes made outside this script (pavucontrol etc.) on the active output."""
+    entry = entry_for(state, name, sink)
+    actual = sink_channels(sink)
+    if any(abs(a - b) > 0.5 for a, b in zip(channels(entry), actual)):
+        set_channels(entry, *map(clamp, actual))
+    entry["mute"] = sink["mute"]
+    return entry
+
+
+def apply(entry, sink_name):
+    left, right = (raw(clamp(v)) for v in channels(entry))
+    run("pactl", "set-sink-volume", sink_name, left, right)
+    run("pactl", "set-sink-mute", sink_name, "1" if entry["mute"] else "0")
+
+
+def switch(state, pci, usb, name):
+    sink = usb if name == "usb" else pci
+    if name == "usb":
+        entry = sync(state, name, usb)  # The EarPods sink keeps its own levels.
+    else:
+        entry = entry_for(state, name, pci)
+        # ALC887 auto-mute disables the rear pin while the front jack is plugged in.
+        # Let the selected port's mixer switches control which output plays instead.
+        run("amixer", "-q", "-c", "Generic", "sset", "Auto-Mute Mode", "Disabled")
+        run("pactl", "set-sink-port", PCI_SINK, OUTPUTS[name][1])
+    run("pactl", "set-default-sink", sink["name"])
+    for stream in pactl_json("sink-inputs"):
+        if stream["sink"] != sink["index"]:
+            run("pactl", "move-sink-input", str(stream["index"]), sink["name"])
+    return entry, sink
+
+
+# --- Focused window ------------------------------------------------------
+
+def descendants(root):
+    children = {}
+    for stat in Path("/proc").glob("[0-9]*/stat"):
+        try:
+            ppid = int(stat.read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            continue
+        children.setdefault(ppid, []).append(int(stat.parent.name))
+    found, todo = set(), [root]
+    while todo:
+        pid = todo.pop()
+        if pid not in found:
+            found.add(pid)
+            todo += children.get(pid, [])
+    return found
+
+
+def window_streams():
+    """Label and streams of the focused window's whole app (all of its streams)."""
+    window = json.loads(run("hyprctl", "activewindow", "-j") or "{}")
+    if not window.get("pid"):
+        return "Window", []
+    pids = descendants(window["pid"])
+    inputs = pactl_json("sink-inputs")
+
+    def app(stream):
+        return stream["properties"].get("application.name")
+
+    mine = [s for s in inputs if int(s["properties"].get("application.process.id", -1)) in pids]
+    names = {app(s) for s in mine} - {None}
+    streams = [s for s in inputs if s in mine or app(s) in names]
+    return (min(names) if names else window.get("class") or "Window"), streams
+
+
+def stream_level(streams):
+    return max(pct(v["value"]) for s in streams for v in s["volume"].values())
+
+
+# --- Popups --------------------------------------------------------------
+
+def level_text(entry):
+    left, right = (round(v) for v in channels(entry))
+    text = f"{left}%" if left == right else f"L {left}%  R {right}%"
+    return f"muted ({text})" if entry["mute"] else text
+
+
+def balance_text(entry):
+    left, right = entry["ratio"]
+    if abs(left - right) < 0.005:
+        return "centered"
+    side, ratio = ("L", left) if left < right else ("R", right)
+    # pactl percentages are cubic, so the dB offset is 60 * log10(ratio).
+    return f"{side} {60 * math.log10(ratio):.1f} dB" if ratio > 0 else f"{side} silent"
+
+
+def window_text(label, streams):
+    if not streams:
+        return f"{label}  no audio"
+    count = f"  ({len(streams)} streams)" if len(streams) > 1 else ""
+    return f"{label}  {round(stream_level(streams))}%{count}"
+
+
+def popup(title, lines, bar, timeout, muted=False):
+    cmd = ["notify-send", "-a", "audio", "-t", str(timeout), "-p",
+           "-h", f"int:value:{round(bar * 100 / CAP)}"]
+    if muted:
+        cmd += ["-c", "audio.muted"]
+    id_file = STATE / "popup-id"
+    if id_file.exists():
+        cmd += ["-r", id_file.read_text().strip() or "0"]
+    try:
+        id_file.write_text(run(*cmd, title, html.escape("\n".join(lines))).strip())
+    except (OSError, subprocess.CalledProcessError):
+        # No notification daemon: fall back to Hyprland's built-in notifications.
+        subprocess.run(["hyprctl", "dismissnotify"], capture_output=True)
+        subprocess.run(["hyprctl", "notify", "-1", str(timeout), "rgb(458588)",
+                        f"{title}: {' | '.join(lines)}"], capture_output=True)
+
+
+# --- Main ----------------------------------------------------------------
+
+def main(action):
+    pci, usb = find_sinks()
+    name, sink = current(pci, usb)
+    state = load()
+
+    if action == "cycle":
+        if name:
+            sync(state, name, sink)
+        options = available(pci, usb)
+        if not options:
+            raise RuntimeError("no audio outputs found")
+        name = options[(options.index(name) + 1) % len(options)] if name in options else options[0]
+        entry, sink = switch(state, pci, usb, name)
+    elif name is None:
+        raise RuntimeError("default output is not front, rear or EarPods; run cycle first")
+    else:
+        entry = sync(state, name, sink)
+
+    bar, label, streams = entry["master"], None, None
+    if action in ("up", "down"):
+        entry["master"] = bar = clamp(entry["master"] + (STEP if action == "up" else -STEP))
+    elif action.startswith(("left-", "right-")):
+        levels = channels(entry)
+        side = 0 if action.startswith("left") else 1
+        levels[side] = bar = clamp(levels[side] + (CHANNEL_STEP if action.endswith("up") else -CHANNEL_STEP))
+        set_channels(entry, *levels)
+    elif action == "mute":
+        entry["mute"] = not entry["mute"]
+    elif action.startswith("window-"):
+        label, streams = window_streams()
+        if streams:
+            bar = clamp(stream_level(streams) + (STEP if action.endswith("up") else -STEP))
+            for stream in streams:
+                run("pactl", "set-sink-input-volume", str(stream["index"]), raw(bar))
+                for value in stream["volume"].values():
+                    value["value"] = int(raw(bar))
+
+    if not action.startswith("window-") and action != "show":
+        apply(entry, sink["name"])
+    save(state)
+
+    if label is None:
+        label, streams = window_streams()
+    output = OUTPUTS[name][0]
+    if action == "show":
+        lines = [f"Output   {output}", f"System   {level_text(entry)}",
+                 f"Balance  {balance_text(entry)}", f"Mute     {'on' if entry['mute'] else 'off'}",
+                 f"Window   {window_text(label, streams)}"]
+        popup("Audio settings", lines, entry["master"], 6000, entry["mute"])
+    else:
+        filled = round(bar * 20 / CAP)
+        lines = [f"System  {level_text(entry)}", window_text(label, streams),
+                 "█" * filled + "░" * (20 - filled) + f" {round(bar)}%"]
+        popup(f"{MUTED_ICON if entry['mute'] else ICON} {output}", lines, bar, 1500, entry["mute"])
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or sys.argv[1] not in ACTIONS:
+        sys.exit(f"Usage: {Path(sys.argv[0]).name} {{{'|'.join(ACTIONS)}}}")
+    STATE.mkdir(parents=True, exist_ok=True)
+    # Held keys fire fast; serialize runs so they don't race on the state file.
+    with open(STATE / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            main(sys.argv[1])
+        except Exception as error:
+            print(f"audio: {error}", file=sys.stderr)
+            subprocess.run(["hyprctl", "notify", "3", "4000", "rgb(cc241d)",
+                            f"Audio: {sys.argv[1]} failed: {error}"], capture_output=True)
+            sys.exit(1)
