@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+trap 'printf "%s\n" "Audio volume adjustment failed" >&2; hyprctl notify 3 4000 "rgb(ff6666)" "Audio: volume adjustment failed" >/dev/null || true' ERR
+
+case "${1:-}" in
+    up) step=5; amount='5%+' ;;
+    down) step=-5; amount='5%-' ;;
+    apply) step=0 ;;
+    *) printf 'Usage: %s {up|down|apply}\n' "$0" >&2; exit 2 ;;
+esac
+
+sink='alsa_output.pci-0000_0b_00.4.analog-stereo'
+if [[ "$1" != apply ]]; then
+    default_sink=$(pactl get-default-sink)
+    if [[ "$default_sink" != "$sink" ]]; then
+        wpctl set-volume -l 1 @DEFAULT_AUDIO_SINK@ "$amount"
+        exit 0
+    fi
+fi
+
+# Calibration: at left=65536 (100%), right=47659 (72.72%, -8.30 dB).
+# Use left as master volume; keep this ratio at every earphone volume level.
+right_at_full=47659
+volumes=$(pactl -f json list sinks | jq -er --arg sink "$sink" \
+    --argjson step "$step" --argjson right "$right_at_full" '
+    .[] | select(.name == $sink) |
+    (if .active_port == "analog-output-lineout" then $right / 65536
+     elif .active_port == "analog-output-headphones" then 1
+     else error("Unsupported audio output port") end) as $ratio |
+    (.volume["front-left"].value | numbers) as $current |
+    ([$current + $step * 65536 / 100, 65536] | min | [., 0] | max | round) as $left |
+    [$left, ($left * $ratio | round)] | @tsv')
+read -r left right <<< "$volumes"
+pactl set-sink-volume "$sink" "$left" "$right"
