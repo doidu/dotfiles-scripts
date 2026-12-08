@@ -24,9 +24,12 @@ The sink and port names are at the top of `audio`. Change them there if your har
 | `audio right-up` / `right-down` | Right channel only, ±2% (on any output) |
 | `audio mute` | Mute or unmute the current output only |
 | `audio window-up` / `window-down` | Volume of the focused window's app, ±5%, same on L and R. Covers all of the app's streams. |
+| `audio reset` | Current output: system 50%, balance centered (L = R), unmuted. Focused app: 100%. |
 | `audio show` | Detailed popup for 6 s: output, L/R levels, balance in dB, mute, and focused app |
 
 Volume is capped at 150%. Each adjustment shows a popup for 1.5 s with the output, the system level (one value when L = R), the focused app's level, and a bar for the value you changed.
+
+The bar covers 0 to 100%. Above 100%, the bar stays full and an orange overlay grows from the left (150% fills half). mako's background fill does the same through the `audio.boost` category.
 
 ### Remembered settings
 
@@ -45,11 +48,23 @@ hyprctl dispatch 'hl.dsp.exec_cmd("mako")'
 
 To start it at login, add `hl.exec_cmd("mako")` to the `hyprland.start` callback in `~/.config/hypr/conf/autostart.lua`.
 
-Muted popups have the category `audio.muted`. To style them in `~/.config/mako/config`:
+Popups use one of four categories: `audio`, `audio.muted`, `audio.boost` (above 100%) and `audio.muted.boost`. Example `~/.config/mako/config` sections (gruvbox):
 
 ```ini
 [app-name=audio category=audio.muted]
 border-color=#CC241D
+
+[app-name=audio category=audio.muted.boost]
+border-color=#CC241D
+
+# The background is the full base fill; the progress fill (level - 100) is the orange overlay.
+[app-name=audio category=audio.boost]
+background-color=#324748E6
+progress-color=over #D65D0E99
+
+[app-name=audio category=audio.muted.boost]
+background-color=#324748E6
+progress-color=over #D65D0E99
 ```
 
 ### Keybinds
@@ -69,8 +84,9 @@ hl.bind("ALT + XF86AudioRaiseVolume", hl.dsp.exec_cmd(audio .. "left-up"), { loc
 hl.bind("ALT + XF86AudioLowerVolume", hl.dsp.exec_cmd(audio .. "left-down"), { locked = true, repeating = true })
 hl.bind("SUPER + XF86AudioRaiseVolume", hl.dsp.exec_cmd(audio .. "right-up"), { locked = true, repeating = true })
 hl.bind("SUPER + XF86AudioLowerVolume", hl.dsp.exec_cmd(audio .. "right-down"), { locked = true, repeating = true })
--- Mute current output, cycle outputs, show detailed settings
+-- Mute current output, cycle outputs, reset, show detailed settings
 hl.bind("XF86AudioMute", hl.dsp.exec_cmd(audio .. "mute"), { locked = true })
+hl.bind("ALT + XF86AudioMute", hl.dsp.exec_cmd(audio .. "reset"), { locked = true })
 hl.bind("SHIFT + XF86AudioMute", hl.dsp.exec_cmd(audio .. "cycle"), { locked = true })
 hl.bind("CTRL + XF86AudioMute", hl.dsp.exec_cmd(audio .. "show"), { locked = true })
 ```
