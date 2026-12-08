@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Cycle audio outputs, adjust balanced volume and per-app volume, and show popups.
 
-Usage: audio {cycle|up|down|left-up|left-down|right-up|right-down|mute|window-up|window-down|show}
+Usage: audio {cycle|up|down|left-up|left-down|right-up|right-down|mute|window-up|window-down|reset|show}
 
 Each output remembers its own volume, left/right ratio and mute state in
 $XDG_STATE_HOME/audio/state.json. Overall volume moves the louder channel and
@@ -26,13 +26,15 @@ OUTPUTS = {
     "usb": ("EarPods (USB)", None),
 }
 STEP, CHANNEL_STEP, CAP = 5, 2, 150
+RESET_SYSTEM, RESET_WINDOW = 50, 100
+BOOST_COLOR = "#D65D0E"  # gruvbox orange, for the part above 100%
 FULL = 65536  # pactl raw value for 100%
 # Rear calibration from the old script: right at 72.72% of left (-8.30 dB).
 SEED_RATIO = {"rear": [1.0, 47659 / FULL]}
 STATE = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "audio"
 ICON, MUTED_ICON = "\U000F057E", "\U000F0581"  # Nerd Font volume_high / volume_off
 ACTIONS = ("cycle", "up", "down", "left-up", "left-down", "right-up", "right-down",
-           "mute", "window-up", "window-down", "show")
+           "mute", "window-up", "window-down", "reset", "show")
 
 
 def run(*cmd):
@@ -200,6 +202,13 @@ def stream_level(streams):
     return max(pct(v["value"]) for s in streams for v in s["volume"].values())
 
 
+def set_streams(streams, level):
+    for stream in streams:
+        run("pactl", "set-sink-input-volume", str(stream["index"]), raw(level))
+        for value in stream["volume"].values():
+            value["value"] = int(raw(level))
+
+
 # --- Popups --------------------------------------------------------------
 
 def level_text(entry):
@@ -224,16 +233,31 @@ def window_text(label, streams):
     return f"{label}  {round(stream_level(streams))}%{count}"
 
 
-def popup(title, lines, bar, timeout, muted=False):
-    cmd = ["notify-send", "-a", "audio", "-t", str(timeout), "-p",
-           "-h", f"int:value:{round(bar * 100 / CAP)}"]
-    if muted:
-        cmd += ["-c", "audio.muted"]
+def text_bar(bar):
+    """Plain and Pango versions of a 0-100% bar; above 100% an orange overlay grows from the left."""
+    boost = round(max(bar - 100, 0) / 5)
+    base = 20 - boost if bar > 100 else round(bar / 5)
+    rest = "█" * base + "░" * (20 - boost - base) + f" {round(bar)}%"
+    markup = f'<span foreground="{BOOST_COLOR}">{"█" * boost}</span>' if boost else ""
+    return "█" * boost + rest, markup + rest
+
+
+def popup(title, lines, bar, timeout, muted=False, with_bar=True):
+    # mako's background fill shows 0-100%; category audio.boost re-styles it so the
+    # fill shows the part above 100% in orange over a full base (see mako config).
+    boost = bar > 100
+    category = "audio" + (".muted" if muted else "") + (".boost" if boost else "")
+    cmd = ["notify-send", "-a", "audio", "-t", str(timeout), "-p", "-c", category,
+           "-h", f"int:value:{round(bar - 100 if boost else bar)}"]
+    body = [html.escape(line) for line in lines]
+    if with_bar:
+        plain, markup = text_bar(bar)
+        lines, body = lines + [plain], body + [markup]
     id_file = STATE / "popup-id"
     if id_file.exists():
         cmd += ["-r", id_file.read_text().strip() or "0"]
     try:
-        id_file.write_text(run(*cmd, title, html.escape("\n".join(lines))).strip())
+        id_file.write_text(run(*cmd, title, "\n".join(body)).strip())
     except (OSError, subprocess.CalledProcessError):
         # No notification daemon: fall back to Hyprland's built-in notifications.
         subprocess.run(["hyprctl", "dismissnotify"], capture_output=True)
@@ -275,10 +299,12 @@ def main(action):
         label, streams = window_streams()
         if streams:
             bar = clamp(stream_level(streams) + (STEP if action.endswith("up") else -STEP))
-            for stream in streams:
-                run("pactl", "set-sink-input-volume", str(stream["index"]), raw(bar))
-                for value in stream["volume"].values():
-                    value["value"] = int(raw(bar))
+            set_streams(streams, bar)
+    elif action == "reset":
+        entry.update(master=RESET_SYSTEM, ratio=[1.0, 1.0], mute=False)
+        bar = RESET_SYSTEM
+        label, streams = window_streams()
+        set_streams(streams, RESET_WINDOW)
 
     if not action.startswith("window-") and action != "show":
         apply(entry, sink["name"])
@@ -291,11 +317,9 @@ def main(action):
         lines = [f"Output   {output}", f"System   {level_text(entry)}",
                  f"Balance  {balance_text(entry)}", f"Mute     {'on' if entry['mute'] else 'off'}",
                  f"Window   {window_text(label, streams)}"]
-        popup("Audio settings", lines, entry["master"], 6000, entry["mute"])
+        popup("Audio settings", lines, entry["master"], 6000, entry["mute"], with_bar=False)
     else:
-        filled = round(bar * 20 / CAP)
-        lines = [f"System  {level_text(entry)}", window_text(label, streams),
-                 "█" * filled + "░" * (20 - filled) + f" {round(bar)}%"]
+        lines = [f"System  {level_text(entry)}", window_text(label, streams)]
         popup(f"{MUTED_ICON if entry['mute'] else ICON} {output}", lines, bar, 1500, entry["mute"])
 
 

@@ -134,6 +134,23 @@ with tempfile.TemporaryDirectory() as directory:
     assert close(levels(sinks[PCI]), [150, 150])
     _, sinks = audio("left-up")
     assert close(levels(sinks[PCI]), [150, 150])
+    # Above 100% the bar is full with an orange overlay for the excess; mako gets audio.boost.
+    popup = (root / "popup").read_text()
+    assert '<span foreground="#D65D0E">' + "█" * 10 + "</span>" + "█" * 10 + " 150%" in popup, popup
+    assert "-c audio.boost" in popup and "int:value:50" in popup
+
+    # Reset: system 50% centered and unmuted, focused app 100%, other apps untouched.
+    reset()
+    audio("cycle")  # rear, with its calibration
+    audio("mute")
+    audio("window-down")
+    data, sinks = audio("reset")
+    assert close(levels(sinks[PCI]), [50, 50]) and sinks[PCI]["mute"] is False
+    assert {s["index"]: levels(s) for s in data["sink-inputs"]} == {
+        10: [100, 100], 11: [100, 100], 12: [100, 100], 13: [100, 100]}
+    assert "█" * 10 + "░" * 10 + " 50%" in (root / "popup").read_text()
+    audio("show")
+    assert "Balance  centered" in (root / "popup").read_text()
 
     # Every output remembers its own level, balance and mute.
     reset()
@@ -163,7 +180,7 @@ with tempfile.TemporaryDirectory() as directory:
     volumes = {s["index"]: levels(s) for s in data["sink-inputs"]}
     assert volumes == {10: [95, 95], 11: [95, 95], 12: [95, 95], 13: [100, 100]}, volumes
     assert "Floorp  95%  (3 streams)" in (root / "popup").read_text()
-    assert "█" * 13 + "░" * 7 + " 95%" in (root / "popup").read_text()
+    assert "█" * 19 + "░" + " 95%" in (root / "popup").read_text()
     audio("window-up", WINDOW=json.dumps({"pid": 4242, "class": "kitty"}))
     assert "kitty  no audio" in (root / "popup").read_text()
 
